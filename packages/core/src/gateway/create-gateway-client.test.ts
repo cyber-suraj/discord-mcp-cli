@@ -100,6 +100,57 @@ describe('createGatewayClient', () => {
     expect(latest().sent).toEqual([{ op: 2, d: identify }])
   })
 
+  it('reconnects with backoff when the Gateway never sends Hello', async () => {
+    const { gateway, latest, sockets } = await start()
+    const reconnecting = vi.fn()
+    gateway.events.on('reconnecting', reconnecting)
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(latest().closedWith).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(latest().closedWith).toBe(4000)
+    expect(reconnecting).toHaveBeenCalledWith(expect.stringContaining('Hello'), 1000)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(sockets).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(latest().closedWith).toBe(4000)
+    expect(reconnecting).toHaveBeenLastCalledWith(expect.stringContaining('Hello'), 2000)
+    gateway.close()
+  })
+
+  it('cancels the Hello deadline after receiving Hello', async () => {
+    const { gateway, latest, sockets } = await start()
+    await vi.advanceTimersByTimeAsync(29_500)
+    latest().receive(HELLO)
+    await settle()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(latest().closedWith).toBeUndefined()
+    expect(latest().sent[0]?.op).toBe(2)
+    expect(sockets).toHaveLength(1)
+    gateway.close()
+  })
+
+  it('cancels the Hello deadline when the user closes the connection', async () => {
+    const { gateway, latest, sockets } = await start()
+    const reconnecting = vi.fn()
+    gateway.events.on('reconnecting', reconnecting)
+    gateway.close()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(latest().closedWith).toBe(1000)
+    expect(sockets).toHaveLength(1)
+    expect(reconnecting).not.toHaveBeenCalled()
+  })
+
+  it('a previous connection’s Hello deadline cannot close its replacement', async () => {
+    const { gateway, latest, sockets } = await start()
+    await vi.advanceTimersByTimeAsync(29_000)
+    latest().closeFromServer(4000)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(sockets).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(latest().closedWith).toBeUndefined()
+    gateway.close()
+  })
+
   it('opens every connection with fresh handshake headers', async () => {
     const handshakeHeaders = vi.fn(async () => ({
       'User-Agent': `UA ${handshakeHeaders.mock.calls.length}`,
@@ -268,8 +319,9 @@ describe('createGatewayClient', () => {
     sockets[0]?.receive({ op: 0, s: 9, t: 'MESSAGE_CREATE', d: {} })
     sockets[0]?.closeFromServer(4000)
     expect(dispatched).toHaveLength(count)
-    await vi.advanceTimersByTimeAsync(60_000)
+    await vi.advanceTimersByTimeAsync(29_999)
     expect(sockets).toHaveLength(2)
+    expect(latest().closedWith).toBeUndefined()
   })
 
   it('reconnects after a payload it cannot read', async () => {
