@@ -51,6 +51,7 @@ const OPCODE = {
 // Any code but 1000 and 1001 keeps the session resumable.
 const RESUMABLE_CLOSE = 4000
 const MAX_RECONNECT_DELAY_MS = 60_000
+const HELLO_TIMEOUT_MS = 30_000
 
 const closeAction = (code: number) => {
   switch (code) {
@@ -121,6 +122,7 @@ export const createGatewayClient = ({
   let session: { id: string; resumeUrl: string; token: string } | undefined
   let identifiedToken: string | undefined
   let seq: number | null = null
+  let helloTimer: ReturnType<typeof setTimeout> | undefined
   let heartbeatTimer: ReturnType<typeof setTimeout> | undefined
   let reopenTimer: ReturnType<typeof setTimeout> | undefined
   let acknowledged = true
@@ -136,6 +138,7 @@ export const createGatewayClient = ({
     send(OPCODE.IDENTIFY, payload)
   }
 
+  const stopHelloTimer = () => clearTimeout(helloTimer)
   const stopHeartbeat = () => clearTimeout(heartbeatTimer)
 
   const startHeartbeat = (intervalMs: number) => {
@@ -165,6 +168,7 @@ export const createGatewayClient = ({
   }
 
   const reconnect = (reason: string, delayMs = backoffMs()) => {
+    stopHelloTimer()
     stopHeartbeat()
     const closing = socket
     socket = undefined
@@ -176,6 +180,7 @@ export const createGatewayClient = ({
     const payload = GatewayPayloadSchema.parse(JSON.parse(String(raw)))
     switch (payload.op) {
       case OPCODE.HELLO:
+        stopHelloTimer()
         startHeartbeat(HelloSchema.parse(payload.d).heartbeat_interval)
         if (session) send(OPCODE.RESUME, { token: session.token, session_id: session.id, seq })
         else {
@@ -220,6 +225,7 @@ export const createGatewayClient = ({
   }
 
   const onClose = (code: number) => {
+    stopHelloTimer()
     stopHeartbeat()
     socket = undefined
     const action = closeAction(code)
@@ -244,6 +250,10 @@ export const createGatewayClient = ({
     if (stopped) return
     const opened = connect(withQuery(session?.resumeUrl ?? url, version), headers)
     socket = opened
+    // Heartbeats cannot detect a stalled connection before Hello arrives.
+    helloTimer = setTimeout(() => {
+      if (opened === socket) reconnect('Discord did not send Hello')
+    }, HELLO_TIMEOUT_MS)
     // Events of a socket the client already gave up on are ignored.
     opened.addEventListener('message', ({ data }) => {
       if (opened !== socket) return
@@ -268,6 +278,7 @@ export const createGatewayClient = ({
   /** Ends the session for good: Discord forgets it and the client does not reconnect. */
   const close = () => {
     stopped = true
+    stopHelloTimer()
     stopHeartbeat()
     clearTimeout(reopenTimer)
     const closing = socket
